@@ -29,7 +29,9 @@ def surface(value):
 
 def document_terms(record):
     # Only searchable surface fields are indexed. ACL, workflow state and metadata remain private.
-    parts = {"text", "title", "name", "summary", "aliases", "tags", "keywords"}
+    # ``terms`` is the signed terminology surface the domain engine ranks against
+    # (old abbreviations are resolved through the published alias dictionary first).
+    parts = {"text", "title", "name", "summary", "aliases", "tags", "keywords", "terms"}
     tokens = chain.from_iterable(terms(part) for key in sorted(parts & record.keys())
                                  for part in surface(record[key]))
     return Counter(token for token in tokens if token.strip())
@@ -67,3 +69,25 @@ def lookup(db, generation, query):
         f"SELECT document_id FROM postings WHERE generation=? AND term IN ({placeholders}) "
         "GROUP BY document_id ORDER BY COUNT(*) DESC, SUM(frequency) DESC, document_id LIMIT 250",
         (generation, *vocabulary))]
+
+
+def candidate_ids(db, generation, vocabulary, limit=64):
+    """Bounded candidate retrieval for one online query.
+
+    Vocabulary is produced with the same tokenizer as the index, so CJK
+    phrase queries recall the documents carrying the signed term.  Only the
+    top ``limit`` document ids are returned; the domain engine performs the
+    authoritative phrase/authority ranking on the loaded bodies.
+    """
+    vocabulary = list(dict.fromkeys(token for token in vocabulary if isinstance(token, str) and token))
+    if not vocabulary or not isinstance(limit, int) or limit <= 0:
+        return []
+    placeholders = ",".join("?" for _ in vocabulary)
+    return [row[0] for row in db.execute(
+        f"SELECT document_id FROM postings WHERE generation=? AND term IN ({placeholders}) "
+        "GROUP BY document_id ORDER BY COUNT(*) DESC, SUM(frequency) DESC, document_id LIMIT ?",
+        (generation, *vocabulary, limit))]
+
+
+def generation_has_postings(db, generation):
+    return db.execute("SELECT 1 FROM postings WHERE generation=? LIMIT 1", (generation,)).fetchone() is not None

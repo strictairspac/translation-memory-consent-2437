@@ -2,11 +2,77 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+ALIAS_CHAIN_LIMIT = 32
+
 
 def words(text, maximum=300):
     if not isinstance(text,str) or not len(text.strip()) <= maximum:
         raise ValueError('文本格式无效')
     return tuple(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text).casefold()))
+
+
+def canonical_phrase(text):
+    """Canonical dictionary key: NFKC + case-fold + token join, so alias
+    matching is insensitive to case, hyphen/space and Unicode normalization."""
+    return ' '.join(words(text))
+
+
+def alias_index(aliases):
+    normalized = {}
+    if isinstance(aliases, dict):
+        for key, target in aliases.items():
+            if isinstance(key, str) and isinstance(target, str):
+                try:
+                    normalized[canonical_phrase(key)] = canonical_phrase(target)
+                except ValueError:
+                    continue
+    return normalized
+
+
+@dataclass(frozen=True)
+class TermResolution:
+    raw: tuple
+    chain: tuple           # canonical phrases followed along the alias graph
+    phrase_tokens: tuple   # engine token tuples for every chain phrase
+    terminal: tuple        # tokens of the final resolved phrase
+    cyclic: bool
+
+
+def resolve_terms(text, policy):
+    """Resolve a queried surface through the current word list.
+
+    The alias graph is the published dictionary version: old abbreviations and
+    marks point at their current designation.  A cycle (甲↔乙) is a dictionary
+    entry with no terminal signed term and is reported as ``cyclic`` so callers
+    can refuse to cite same-named unrelated examples.
+    """
+    if not isinstance(policy, dict):
+        raise ValueError('词表不可用')
+    aliases = policy.get('aliases')
+    if not isinstance(aliases, dict):
+        raise ValueError('词表不可用')
+    raw = words(text)
+    start = ' '.join(raw)
+    mapping = alias_index(aliases)
+    chain = [start]
+    seen = {start}
+    current = start
+    cyclic = False
+    for _ in range(ALIAS_CHAIN_LIMIT):
+        nxt = mapping.get(current)
+        if nxt is None:
+            break
+        if nxt in seen:
+            cyclic = True
+            chain.append(nxt)
+            break
+        seen.add(nxt)
+        chain.append(nxt)
+        current = nxt
+    phrase_tokens = tuple(tuple(words(phrase)) for phrase in chain)
+    terminal = phrase_tokens[-1] if phrase_tokens else raw
+    return TermResolution(raw=raw, chain=tuple(chain), phrase_tokens=phrase_tokens,
+                          terminal=terminal, cyclic=cyclic)
 
 
 def label(value):
@@ -46,12 +112,7 @@ class Citation:
 
 
 def expanded_terms(text, policy):
-    tokens = words(text)
-    aliases = policy.get('aliases')
-    if not isinstance(aliases,dict):
-        raise ValueError('词表不可用')
-    normalized = ' '.join(tokens)
-    return words(aliases.get(normalized, normalized))
+    return resolve_terms(text, policy).terminal
 
 
 def score(query_words,row):
@@ -74,6 +135,55 @@ def score(query_words,row):
     if type(priority) is not int or not 0 <= priority <= 10:
         raise ValueError('决议优先级无效')
     return (exact,len(unique),priority), unique
+
+
+def rank_resolution(resolution, row):
+    """Rank one decision record against a resolved query.
+
+    The queried surface (the old abbreviation / the mark on the shooting
+    list) is binding identity: a record whose term equals that surface is the
+    sheet for this entry.  The alias target supplies the current meaning
+    evidence (e.g. several marks share 粗剪), so the specific signed sheet
+    beats another mark's sheet and beats same-named public examples that only
+    share the surface.  Higher tuple values rank first.
+    """
+    terms = row.get('terms')
+    if not isinstance(terms, list) or not terms:
+        raise ValueError('缺少检索词项')
+    priority = row.get('priority', 0)
+    if type(priority) is not int or not 0 <= priority <= 10:
+        raise ValueError('决议优先级无效')
+    raw_tuple = tuple(resolution.raw)
+    terminal_tuple = tuple(resolution.terminal)
+    phrase_tuples = [tuple(tokens) for tokens in resolution.phrase_tokens]
+    raw_set = set(raw_tuple)
+    terminal_set = set(terminal_tuple)
+    chain_sets = [set(tokens) for tokens in phrase_tuples]
+    raw_exact = 0
+    terminal_exact = 0
+    chain_exact = 0
+    matched = set()
+    for term in terms:
+        tokens = words(term)
+        token_set = set(tokens)
+        if raw_tuple == tokens:
+            raw_exact = 1
+        if terminal_tuple == tokens:
+            terminal_exact = 1
+        if any(phrase == tokens for phrase in phrase_tuples):
+            chain_exact = 1
+        common_raw = raw_set & token_set
+        common_terminal = terminal_set & token_set
+        if common_raw:
+            matched.update(common_raw)
+        if common_terminal:
+            matched.update(common_terminal)
+        for phrase_set in chain_sets:
+            matched.update(phrase_set & token_set)
+    if not matched:
+        return (0, 0, 0, 0, priority), []
+    rank = (raw_exact, terminal_exact, chain_exact, len(matched), priority)
+    return rank, sorted(matched)
 
 
 def citation_item(row, matched):

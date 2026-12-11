@@ -1,0 +1,10 @@
+{
+  "command": "revoke_client",
+  "expected_generation": 1,
+  "payload": {
+    "id": "TM-11",
+    "revision": 3,
+    "client": "studio-A",
+    "review_ticket": "rights-17"
+  }
+}
